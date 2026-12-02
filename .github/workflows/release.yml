@@ -1,0 +1,104 @@
+name: Release
+
+# 触发方式：
+#   1) 推送 v* 标签（推荐发版流程：改 package.json 版本号 → 提交推送 → git tag vX.Y.Z && git push origin vX.Y.Z）
+#   2) workflow_dispatch 手动触发（可指定 tag，用于补发）
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的标签（留空则取仓库最新 v* 标签）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 拉取标签，供版本校验与手动触发时解析
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 确定发布标签
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          fi
+          if [ -z "$TAG" ]; then echo "无法确定发布标签"; exit 1; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 安装依赖并构建
+        run: |
+          npm ci
+          npm run build
+
+      - name: 校验版本号与标签一致
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          TAG="${{ steps.tag.outputs.tag }}"
+          if [ "v$VER" != "$TAG" ]; then
+            echo "package.json 版本 ($VER) 与标签 ($TAG) 不一致，请先同步版本号"
+            exit 1
+          fi
+
+      - name: 打包发布产物
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          STAGE=tabby-server-monitor
+          rm -rf "$STAGE" "tabby-server-monitor-"*.zip
+          mkdir -p "$STAGE"
+          cp -R dist package.json README.md CHANGELOG.md "$STAGE/"
+          zip -qr "tabby-server-monitor-${TAG#v}.zip" "$STAGE"
+
+      - name: 提取 CHANGELOG 中该版本的说明
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          awk -v tag="$TAG" 'BEGIN{p=0} /^## /{ if(p) exit; if(index($0, "## " tag) == 1) p=1 } p' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "CHANGELOG.md 中未找到 $TAG 的段落（格式应为 '## $TAG（标题）'）"
+            exit 1
+          fi
+
+      - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" tabby-server-monitor-*.zip --clobber
+          else
+            gh release create "$TAG" tabby-server-monitor-*.zip \
+              --title "$TAG" \
+              --notes-file notes.md \
+              --verify-tag
+          fi
+
+      # 可选：发 npm（让 Tabby 插件管理器一键安装/更新）。启用步骤：
+      #   1) 仓库 Settings → Secrets → Actions 添加 NPM_TOKEN（npm access token）
+      #   2) 取消下方注释；package.json 建议补 "prepublishOnly": "npm run build"
+      # - name: 发布到 npm
+      #   run: |
+      #     node -e "const f='package.json';const p=require('./'+f);if(p.version!==process.env.TAG.slice(1))process.exit(1)"
+      #     npm publish
+      #   env:
+      #     TAG: ${{ steps.tag.outputs.tag }}
+      #     NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
