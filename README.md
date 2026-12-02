@@ -156,26 +156,6 @@ cp -r dist "$dest/"
 - 本机磁盘监控支持 macOS/Linux。
 - Web 版 Tabby 不支持 SSH/本机命令采集，仅保留基础信息。
 
-## 发版（GitHub Release 自动化）
-
-发版由 `.github/workflows/release.yml` 自动完成：推送 `v*` 标签后，GitHub 云端自动构建 → 校验版本号与 CHANGELOG 一致 → 打包 → 创建 Release（CHANGELOG 对应段落为正文，zip 为附件），无需本地登录任何凭证。
-
-发一个新版本：
-
-1. 更新 `package.json` 的 `version`（semver：新功能升 minor，修复升 patch）
-2. 在 `CHANGELOG.md` 顶部新增段落，标题**必须**为 `## vX.Y.Z（标题）` 格式且与版本号一致（否则工作流会失败拦截）
-3. `npm run build` 并提交 `dist/`（见「开发构建」）
-4. 提交推送后打标签并推送：
-
-   ```bash
-   git tag -a vX.Y.Z -m "vX.Y.Z ..."
-   git push origin vX.Y.Z
-   ```
-
-5. 约 1 分钟后在 Actions（绿勾）与 Releases 查看结果；漏改版本号或 CHANGELOG 会在对应步骤红字报错，不会发出错版本
-
-手动补发或指定标签：Actions → Release → Run workflow（workflow_dispatch）。
-
 ## License
 
 MIT
