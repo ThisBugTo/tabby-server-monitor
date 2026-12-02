@@ -8,6 +8,14 @@
   "main": "dist/index.js",
   "author": "zhangjunhu",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThisBugTo/tabby-server-monitor.git"
+  },
+  "homepage": "https://github.com/ThisBugTo/tabby-server-monitor#readme",
+  "bugs": {
+    "url": "https://github.com/ThisBugTo/tabby-server-monitor/issues"
+  },
   "scripts": {
     "build": "webpack --progress",
     "watch": "webpack --watch --progress"
