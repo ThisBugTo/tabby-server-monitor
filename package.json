@@ -6,7 +6,7 @@
     "tabby-plugin"
   ],
   "main": "dist/index.js",
-  "author": "zhangjunhu",
+  "author": "ThisBugTo",
   "license": "MIT",
   "repository": {
     "type": "git",
