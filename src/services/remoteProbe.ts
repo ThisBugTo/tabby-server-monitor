@@ -20,6 +20,10 @@ const M_DISK = '#SM#DISK'
 const M_IP = '#SM#IP'
 const M_PS = '#SM#PS'
 const M_END = '#SM#END'
+/** 远端无 /proc（非 Linux）标记：进程探测不可用，只能依赖 shell 工作目录上报 */
+const M_NOPROC = '#SM#NOPROC'
+/** 多个交互 shell 候选标记（连接复用）：后跟逗号分隔的 pid 列表 */
+const M_MULTI = '#SM#MULTI:'
 
 /**
  * 采集分三个阶段，先查到的先回填（不互相等待）：
@@ -112,36 +116,190 @@ export function buildRemoteAuxCommand (opts: ProbeExtra = {}): string {
     ].join('\n')
 }
 
+/** 交互 shell cwd 探测所用的平台方案 */
+export type CwdProbeFlavor = 'linux' | 'darwin'
+
+/** 交互 shell cwd 探测结果 */
+export interface CwdProbeResult {
+    /** 读到的实时工作目录；未读到为 null */
+    cwd: string|null
+    /** linux 方案探测到远端无 /proc：调用方应切换到 darwin（ps+lsof）方案 */
+    noProc: boolean
+    /** 检测到多个交互 shell 且目录不一致（连接复用），无法确定本标签的目录 */
+    ambiguous: boolean
+}
+
 /**
- * 无 shell 集成（终端不上报 OSC 1337 CurrentDir）时的 cwd 兜底探测命令（仅 Linux）：
- * 在 exec 通道内向上找本 SSH 连接的 sshd 会话进程，再读取其子进程（交互 shell）的 /proc/<pid>/cwd。
- * 只读、不碰交互终端；连接复用（reuseSession）时子进程含其他标签的 shell，由调用方禁用本探测。
+ * 无 shell 集成（或上报值过期）时的 cwd 实时探测命令（仅 Linux）：
+ * 直接读 proc 文件系统的进程 stat（不依赖 ps，兼容 busybox/Alpine），awk 内完成：
+ * 1. 以 /proc/self/stat 的 ppid 定位执行命令的 shell（避免依赖 $$，fish 也能跑）；
+ * 2. 向上最多 8 层定位承载本连接的 sshd 会话进程（直接父级不一定是 sshd）；
+ * 3. 收集其下带 tty 的交互 shell（兼容登录 shell 的前导 "-" 命名；找不到时取祖先链
+ *    经过该 sshd 的带 tty shell）。唯一候选直接 readlink（单次扫描，常规路径）；
+ *    多个候选（连接复用下多标签共享同一连接）输出 MULTI 标记，由调用方读取各候选
+ *    的 cwd 一致性判定：目录一致则采用，不一致才放弃，避免跟错到其他标签页。
+ * 只读、不碰交互终端。
  */
 export function buildInteractiveCwdCommand (): string {
     const shells = 'bash|zsh|sh|dash|ash|ksh|ksh93|mksh|busybox|fish|tcsh|csh|nu|xonsh|oil|oil-osh|pwsh|elvish'
-    return [
-        // $$ 必须在单引号外展开：拿到执行本命令的 shell 进程 pid
-        `c=$(ps -eo pid=,ppid=,tty=,comm= 2>/dev/null | awk -v me="$$" '`,
-        '{ pid[NR]=$1; ppid[NR]=$2; tty[NR]=$3; comm[NR]=$4 }',
-        'END {',
-        '  dad = "";',
-        '  for (i = 1; i <= NR; i++) if (pid[i] + 0 == me + 0) { dad = ppid[i]; break }',
-        '  if (dad == "") exit;',
-        '  for (i = 1; i <= NR; i++) if (pid[i] + 0 == dad + 0) { if (comm[i] !~ /^sshd/) dad = ""; break }',
-        '  if (dad == "") exit;',
-        `  for (i = 1; i <= NR; i++) if (ppid[i] + 0 == dad + 0 && pid[i] + 0 != me + 0 && tty[i] != "?" && tty[i] != "" && comm[i] ~ /^(${shells})$/) { print pid[i]; exit }`,
+    const body = [
+        '{',
+        '  s = index($0, "(")',
+        '  if (s == 0) next',
+        '  pid = $1 + 0',
+        '  rest = substr($0, s + 1)',
+        '  last = 0',
+        '  for (i = length(rest); i > 0; i--) if (substr(rest, i, 1) == ")") { last = i; break }',
+        '  if (last == 0) next',
+        '  comm = substr(rest, 1, last - 1)',
+        '  if (split(substr(rest, last + 1), f, " ") < 5) next',
+        '  n++',
+        '  P[n] = pid; PP[n] = f[2] + 0; TY[n] = f[5] + 0; CO[n] = comm',
+        '  if (FILENAME == "/proc/self/stat") me = f[2] + 0',
         '}',
-        `')`,
-        `if [ -n "$c" ]; then readlink /proc/$c/cwd 2>/dev/null; fi`,
+        'END {',
+        '  if (me == 0 || n == 0) exit',
+        '  node = 0',
+        '  for (i = 1; i <= n; i++) if (P[i] == me) { node = PP[i]; break }',
+        '  sshd = 0',
+        '  for (h = 0; h < 8 && node > 0; h++) {',
+        '    found = 0',
+        '    for (i = 1; i <= n; i++) if (P[i] == node) {',
+        '      found = 1',
+        '      if (CO[i] ~ /^sshd/) { sshd = node } else { node = PP[i] }',
+        '      break',
+        '    }',
+        '    if (!found || sshd > 0) break',
+        '  }',
+        '  if (sshd == 0) exit',
+        `  shells = "^(-?)(${shells})$"`,
+        '  cnt = 0; cand = ""',
+        '  for (i = 1; i <= n; i++) if (PP[i] == sshd && P[i] != me && TY[i] != 0 && CO[i] ~ shells) { cnt++; cand = cand (cnt > 1 ? "," : "") P[i] }',
+        '  if (cnt == 0) {',
+        '    for (i = 1; i <= n; i++) {',
+        '      if (P[i] == me || TY[i] == 0 || CO[i] !~ shells) continue',
+        '      anc = PP[i]; ok = 0',
+        '      for (h = 0; h < 4 && anc > 0; h++) {',
+        '        if (anc == sshd) { ok = 1; break }',
+        '        step = 0',
+        '        for (j = 1; j <= n; j++) if (P[j] == anc) { anc = PP[j]; step = 1; break }',
+        '        if (!step) break',
+        '      }',
+        '      if (ok) { cnt++; cand = cand (cnt > 1 ? "," : "") P[i] }',
+        '    }',
+        '  }',
+    ]
+    // A：唯一候选输出 pid（常规路径，单次扫描）；B：A 失败且多候选时输出 MULTI 标记（复用多标签）
+    const progA = [...body, '  if (cnt == 1) print cand', '}'].join('\n')
+    const progB = [...body, `  if (cnt > 1) print "${M_MULTI}" cand`, '}'].join('\n')
+    const scan = '/proc/self/stat /proc/[0-9]*/stat'
+    // && / || / ; / $( ) / 单引号：POSIX sh 与 fish(3.4+) 通用；/proc 缺失时只输出 NOPROC 标记
+    return [
+        `test -d /proc/self || echo '${M_NOPROC}'`,
+        `readlink /proc/$(awk '${progA}' ${scan} 2>/dev/null)/cwd 2>/dev/null || awk '${progB}' ${scan} 2>/dev/null`,
         `echo '${M_END}'`,
-    ].join('\n')
+    ].join(';\n')
 }
 
-/** 探测本连接交互 shell 的当前目录（无 shell 集成时的兜底；失败/不支持返回 null） */
-export async function probeInteractiveCwd (sshSession: SSHTabSession): Promise<string|null> {
-    const out = await execRemoteCommand(sshSession, buildInteractiveCwdCommand(), 6000)
-    const lines = out.split('\n').map(s => s.trim()).filter(s => s.startsWith('/'))
-    return lines.length ? lines[lines.length - 1] : null
+/**
+ * 无 /proc 环境（macOS/FreeBSD 等）的 cwd 实时探测命令：
+ * 1. `ps -ww -axo pid=,ppid=,tty=,comm=,args=`（BSD 语法，ww 不截断）；
+ * 2. awk 用随机标记定位执行本命令的 shell（不依赖 $$，fish 也能跑），comm 兼容全路径
+ *    与登录 shell 前导 "-"（如 /bin/zsh、-zsh）；
+ * 3. 同样向上定位 sshd（兼容 /usr/sbin/sshd 全路径）、收集带 tty 的交互 shell；
+ * 4. 唯一候选经 xargs+lsof 读 cwd（单次命令完成）；多候选输出 MULTI 标记由调用方比对。
+ * 只读；需要本机 lsof（macOS/FreeBSD 自带）。
+ */
+export function buildDarwinCwdCommand (mark: string): string {
+    const shells = '(^|/)(-?)(bash|zsh|sh|dash|ash|ksh|ksh93|mksh|busybox|fish|tcsh|csh|nu|xonsh|oil|oil-osh|pwsh|elvish)$'
+    const body = [
+        '{',
+        '  pid = $1 + 0; ppid = $2 + 0; tty = $3; comm = $4',
+        '  n++; P[n] = pid; PP[n] = ppid; TY[n] = tty; CO[n] = comm',
+        '  if (index($0, mark) > 0 && comm ~ shells) me = pid',
+        '}',
+        'END {',
+        '  if (me == 0 || n == 0) exit',
+        '  node = 0',
+        '  for (i = 1; i <= n; i++) if (P[i] == me) { node = PP[i]; break }',
+        '  sshd = 0',
+        '  for (h = 0; h < 8 && node > 0; h++) {',
+        '    found = 0',
+        '    for (i = 1; i <= n; i++) if (P[i] == node) {',
+        '      found = 1',
+        '      if (CO[i] ~ /(^|\\/)sshd/) { sshd = node } else { node = PP[i] }',
+        '      break',
+        '    }',
+        '    if (!found || sshd > 0) break',
+        '  }',
+        '  if (sshd == 0) exit',
+        '  cnt = 0; cand = ""',
+        '  for (i = 1; i <= n; i++) if (PP[i] == sshd && P[i] != me && TY[i] != "??" && TY[i] != "?" && TY[i] != "" && CO[i] ~ shells) { cnt++; cand = cand (cnt > 1 ? "," : "") P[i] }',
+        '  if (cnt == 0) {',
+        '    for (i = 1; i <= n; i++) {',
+        '      if (P[i] == me || TY[i] == "??" || TY[i] == "?" || TY[i] == "" || CO[i] !~ shells) continue',
+        '      anc = PP[i]; ok = 0',
+        '      for (h = 0; h < 4 && anc > 0; h++) {',
+        '        if (anc == sshd) { ok = 1; break }',
+        '        step = 0',
+        '        for (j = 1; j <= n; j++) if (P[j] == anc) { anc = PP[j]; step = 1; break }',
+        '        if (!step) break',
+        '      }',
+        '      if (ok) { cnt++; cand = cand (cnt > 1 ? "," : "") P[i] }',
+        '    }',
+        '  }',
+    ]
+    const progA = [...body, '  if (cnt == 1) print cand', '}'].join('\n')
+    const progB = [...body, `  if (cnt > 1) print "${M_MULTI}" cand`, '}'].join('\n')
+    const psScan = `ps -ww -axo pid=,ppid=,tty=,comm=,args= 2>/dev/null`
+    // 单次命令完成“找 shell → 上溯 sshd → 唯一候选读 cwd”；无 $( )/赋值/循环，fish 也能执行
+    return [
+        `${psScan} | awk -v mark='${mark}' -v shells='${shells}' '${progA}' | xargs -I@ lsof -a -d cwd -p @ -Fn 2>/dev/null | sed -n 's/^n//p'`,
+        `echo '${M_END}'`,
+    ].join(';\n')
+}
+
+/** 多候选比对阶段的命令（由调用方按 flavor 构建）：逐个读候选进程的 cwd */
+export function buildCwdReadCommand (ids: string[], flavor: CwdProbeFlavor): string {
+    const reads = flavor === 'darwin'
+        ? ids.map(id => `lsof -a -d cwd -p ${id} -Fn 2>/dev/null | sed -n 's/^n//p'`)
+        : ids.map(id => `readlink /proc/${id}/cwd 2>/dev/null || true`)
+    return `${reads.join('; ')}; echo '${M_END}'`
+}
+
+/**
+ * 实时探测本连接交互 shell 的工作目录（无 shell 集成时的主通道）。
+ * linux：直读 proc 文件系统（单次扫描）；darwin：ps+lsof（无 /proc 的 macOS/FreeBSD）。
+ * 连接复用下若发现多个交互 shell：先读全部候选的 cwd，目录一致则采用（安全），
+ * 不一致则返回 ambiguous:true（避免跟错到其他标签页的目录）。
+ */
+export async function probeInteractiveCwd (sshSession: SSHTabSession, flavor: CwdProbeFlavor): Promise<CwdProbeResult> {
+    const mark = `#SM#m${Math.random().toString(36).slice(2, 10)}`
+    const cmd = flavor === 'darwin' ? buildDarwinCwdCommand(mark) : buildInteractiveCwdCommand()
+    const out = await execRemoteCommand(sshSession, cmd, 8000)
+    if (flavor === 'linux' && out.includes(M_NOPROC)) {
+        return { cwd: null, noProc: true, ambiguous: false }
+    }
+    const lines = out.split('\n').map(s => s.trim()).filter(Boolean)
+    const direct = lines.find(s => s.startsWith('/'))
+    if (direct) {
+        return { cwd: direct, noProc: false, ambiguous: false }
+    }
+    const multi = lines.find(s => s.startsWith(M_MULTI))
+    if (!multi) {
+        return { cwd: null, noProc: false, ambiguous: false }
+    }
+    // 多个候选：逐个读 cwd，全部一致才采用（显式列出 pid，不用 shell 循环，fish 也能执行）
+    const ids = multi.slice(M_MULTI.length).split(',').map(s => s.trim()).filter(s => /^\d+$/.test(s))
+    if (!ids.length) {
+        return { cwd: null, noProc: false, ambiguous: false }
+    }
+    const out2 = await execRemoteCommand(sshSession, buildCwdReadCommand(ids, flavor), 6000)
+    const paths = [...new Set(out2.split('\n').map(s => s.trim()).filter(s => s.startsWith('/')))]
+    if (paths.length === 1) {
+        return { cwd: paths[0], noProc: false, ambiguous: false }
+    }
+    return { cwd: null, noProc: false, ambiguous: paths.length > 1 }
 }
 
 function withTimeout<T> (promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
